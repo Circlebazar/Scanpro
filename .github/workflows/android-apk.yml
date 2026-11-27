@@ -33,18 +33,33 @@ jobs:
 
       - name: Set up Gradle & cache
         uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.3.1'
+          cache-provider: 'basic'
 
-      - name: Restore debug keystore from repository base64
-        run: base64 -d debug.keystore.base64 > debug.keystore
+      - name: Prepare debug keystore & secrets placeholder
+        run: |
+          if [ ! -f .env.example ]; then
+            touch .env.example
+          fi
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
+            else
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
 
-      - name: Make Gradle wrapper executable
-        run: chmod +x gradlew
-
-      - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --tests com.example.ScanProUnitTest --stacktrace
-
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+      - name: Run unit tests & build Debug APK
+        run: gradle :app:testDebugUnitTest --tests com.example.ScanProUnitTest assembleDebug --console=plain --stacktrace -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v6
