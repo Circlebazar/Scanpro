@@ -1,0 +1,31 @@
+package com.example
+
+import android.content.Context
+import com.example.data.local.PreferencesRepository
+import com.example.data.local.ScanProDatabase
+import com.example.data.repository.DocumentRepository
+import com.example.service.ImageProcessingService
+import com.example.service.OcrService
+import com.example.service.PdfService
+import com.example.service.scanner.DocumentDetectorService
+
+class AppContainer(context: Context) {
+    private val appContext = context.applicationContext
+
+    val database: ScanProDatabase by lazy { ScanProDatabase.getInstance(appContext) }
+    val preferencesRepository: PreferencesRepository by lazy { PreferencesRepository(appContext) }
+    val documentDetectorService: DocumentDetectorService by lazy { DocumentDetectorService() }
+    val imageProcessingService: ImageProcessingService by lazy {
+        ImageProcessingService(appContext, documentDetectorService)
+    }
+    val pdfService: PdfService by lazy { PdfService(appContext) }
+    val ocrService: OcrService by lazy { OcrService(pdfService) }
+    val documentRepository: DocumentRepository by lazy {
+        DocumentRepository(
+            context = appContext,
+            documentDao = database.documentDao(),
+            folderDao = database.folderDao(),
+            pdfService = pdfService
+        )
+    }
+}

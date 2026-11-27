@@ -1,0 +1,6 @@
+{
+  "name": "ScanPro",
+  "description": "ScanPro – Scanner & PDF Tools. Document scanner, multi-page scan editor, PDF exporter, document manager, and on-device multi-language OCR.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
