@@ -11,9 +11,10 @@ enum class ScanMode(val label: String, val aspectRatioHint: Float?) {
 
 enum class ScanFilter(val label: String) {
     ORIGINAL("Original"),
+    AUTO_ENHANCE("Auto Enhance"),
     MAGIC_COLOR("Magic Color"),
     GRAYSCALE("Grayscale"),
-    BLACK_AND_WHITE("B&W")
+    BLACK_AND_WHITE("Black & White")
 }
 
 enum class PdfPageSize(val label: String, val widthPoints: Int?, val heightPoints: Int?) {
@@ -71,6 +72,7 @@ data class DraftScanPage(
     val rawImagePath: String,
     val previewImagePath: String,
     val corners: QuadPoints = QuadPoints(),
+    val needsManualCrop: Boolean = false,
     val rotationDegrees: Int = 0,
     val filter: ScanFilter = ScanFilter.MAGIC_COLOR,
     val brightness: Float = 0f,

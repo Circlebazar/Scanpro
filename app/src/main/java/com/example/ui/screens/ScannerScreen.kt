@@ -2,15 +2,20 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.util.Size as AndroidSize
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
@@ -19,6 +24,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -61,9 +67,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,8 +102,11 @@ import com.example.service.scanner.OpenCvInitializer
 import com.example.ui.theme.ScanLaserGlow
 import com.example.ui.viewmodel.FlashOption
 import com.example.ui.viewmodel.ScanSessionViewModel
+import kotlinx.coroutines.delay
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 @Composable
@@ -151,8 +161,23 @@ fun ScannerScreen(
     var camera by remember { mutableStateOf<Camera?>(null) }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
     var isCapturing by remember { mutableStateOf(false) }
-    var lastAnalysisMs by remember { mutableLongStateOf(0L) }
+    val lastAnalysisMs = remember { AtomicLong(0L) }
     var cameraError by remember { mutableStateOf<String?>(null) }
+
+    var previewWidthPx by remember { mutableIntStateOf(0) }
+    var previewHeightPx by remember { mutableIntStateOf(0) }
+    val currentPreviewWidth by rememberUpdatedState(previewWidthPx)
+    val currentPreviewHeight by rememberUpdatedState(previewHeightPx)
+    val currentUseFront by rememberUpdatedState(uiState.useFrontCamera)
+    val currentScanMode by rememberUpdatedState(uiState.scanMode)
+
+    var focusPoint by remember { mutableStateOf<Offset?>(null) }
+    LaunchedEffect(focusPoint) {
+        if (focusPoint != null) {
+            delay(900L)
+            focusPoint = null
+        }
+    }
 
     val performCapture: () -> Unit = {
         val capture = imageCapture
@@ -231,73 +256,103 @@ fun ScannerScreen(
                 PreviewView(context).apply {
                     scaleType = PreviewView.ScaleType.FILL_CENTER
                     implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                    addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                        if (v.width > 0 && v.height > 0) {
+                            previewWidthPx = v.width
+                            previewHeightPx = v.height
+                        }
+                    }
                 }
             }
 
-            DisposableEffect(lifecycleOwner, uiState.useFrontCamera) {
-                val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-                val listener = Runnable {
-                    runCatching {
-                        val provider = cameraProviderFuture.get()
-                        val hasBack = provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)
-                        val hasFront = provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)
-                        scanViewModel.setCameraCapabilities(hasFront = hasFront && hasBack)
+            val isPreviewLaidOut = previewWidthPx > 0 && previewHeightPx > 0
 
-                        val selector = when {
-                            uiState.useFrontCamera && hasFront -> CameraSelector.DEFAULT_FRONT_CAMERA
-                            hasBack -> CameraSelector.DEFAULT_BACK_CAMERA
-                            hasFront -> CameraSelector.DEFAULT_FRONT_CAMERA
-                            else -> error("No camera hardware available on this device")
-                        }
+            DisposableEffect(lifecycleOwner, uiState.useFrontCamera, isPreviewLaidOut) {
+                if (!isPreviewLaidOut) {
+                    onDispose { }
+                } else {
+                    val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+                    var cancelled = false
+                    val listener = Runnable {
+                        if (cancelled) return@Runnable
+                        runCatching {
+                            val provider = cameraProviderFuture.get()
+                            val hasBack = provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)
+                            val hasFront = provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)
+                            scanViewModel.setCameraCapabilities(hasFront = hasFront && hasBack)
 
-                        val preview = Preview.Builder().build().apply {
-                            surfaceProvider = previewView.surfaceProvider
-                        }
-                        val capture = ImageCapture.Builder()
-                            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                            .build()
-                        val analysis = ImageAnalysis.Builder()
-                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                            .build()
-                            .apply {
-                                setAnalyzer(analysisExecutor) { imageProxy ->
-                                    try {
-                                        val now = System.currentTimeMillis()
-                                        if (now - lastAnalysisMs >= 130L) {
-                                            lastAnalysisMs = now
-                                            val detection = documentDetectorService.analyzeCameraFrame(
-                                                imageProxy = imageProxy,
-                                                isFrontCamera = uiState.useFrontCamera,
-                                                previewWidth = previewView.width,
-                                                previewHeight = previewView.height
-                                            )
-                                            previewView.post {
-                                                scanViewModel.onFrameAnalyzed(detection, now)
-                                            }
-                                        }
-                                    } finally {
-                                        imageProxy.close()
-                                    }
-                                }
+                            val selector = when {
+                                uiState.useFrontCamera && hasFront -> CameraSelector.DEFAULT_FRONT_CAMERA
+                                hasBack -> CameraSelector.DEFAULT_BACK_CAMERA
+                                hasFront -> CameraSelector.DEFAULT_FRONT_CAMERA
+                                else -> error("No camera hardware available on this device")
                             }
 
-                        provider.unbindAll()
-                        val boundCamera = provider.bindToLifecycle(
-                            lifecycleOwner,
-                            selector,
-                            preview,
-                            capture,
-                            analysis
-                        )
-                        camera = boundCamera
-                        imageCapture = capture
-                    }.onFailure { err ->
-                        cameraError = err.message ?: "Camera unavailable on this device"
+                            val analysisResolutionSelector = ResolutionSelector.Builder()
+                                .setResolutionStrategy(
+                                    ResolutionStrategy(
+                                        AndroidSize(1280, 720),
+                                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                    )
+                                )
+                                .build()
+
+                            val preview = Preview.Builder().build().apply {
+                                surfaceProvider = previewView.surfaceProvider
+                            }
+                            val capture = ImageCapture.Builder()
+                                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                                .build()
+                            val analysis = ImageAnalysis.Builder()
+                                .setResolutionSelector(analysisResolutionSelector)
+                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                .build()
+                                .apply {
+                                    setAnalyzer(analysisExecutor) { imageProxy ->
+                                        try {
+                                            val now = System.currentTimeMillis()
+                                            val prevMs = lastAnalysisMs.get()
+                                            if (now - prevMs >= 110L && lastAnalysisMs.compareAndSet(prevMs, now)) {
+                                                val detection = documentDetectorService.analyzeCameraFrame(
+                                                    imageProxy = imageProxy,
+                                                    isFrontCamera = currentUseFront,
+                                                    previewWidth = currentPreviewWidth,
+                                                    previewHeight = currentPreviewHeight,
+                                                    scanMode = currentScanMode
+                                                )
+                                                previewView.post {
+                                                    scanViewModel.onFrameAnalyzed(detection, now)
+                                                }
+                                            }
+                                        } finally {
+                                            imageProxy.close()
+                                        }
+                                    }
+                                }
+
+                            val groupBuilder = UseCaseGroup.Builder()
+                                .addUseCase(preview)
+                                .addUseCase(capture)
+                                .addUseCase(analysis)
+                            previewView.viewPort?.let { groupBuilder.setViewPort(it) }
+
+                            provider.unbindAll()
+                            val boundCamera = provider.bindToLifecycle(
+                                lifecycleOwner,
+                                selector,
+                                groupBuilder.build()
+                            )
+                            camera = boundCamera
+                            imageCapture = capture
+                        }.onFailure { err ->
+                            cameraError = err.message ?: "Camera unavailable on this device"
+                        }
                     }
-                }
-                cameraProviderFuture.addListener(listener, ContextCompat.getMainExecutor(context))
-                onDispose {
-                    runCatching { cameraProviderFuture.get().unbindAll() }
+                    cameraProviderFuture.addListener(listener, ContextCompat.getMainExecutor(context))
+                    onDispose {
+                        cancelled = true
+                        runCatching { cameraProviderFuture.get().unbindAll() }
+                    }
                 }
             }
 
@@ -312,12 +367,24 @@ fun ScannerScreen(
                             }
                         }
                     }
+                    .pointerInput(camera) {
+                        detectTapGestures { offset ->
+                            val cam = camera ?: return@detectTapGestures
+                            focusPoint = offset
+                            val meteringPt = previewView.meteringPointFactory.createPoint(offset.x, offset.y)
+                            val action = FocusMeteringAction.Builder(meteringPt)
+                                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                .build()
+                            cam.cameraControl.startFocusAndMetering(action)
+                        }
+                    }
             )
 
             ScannerOverlayCanvas(
                 scanMode = uiState.scanMode,
                 detectedQuad = uiState.livePreviewQuad,
                 qualityState = uiState.detectionQuality,
+                focusPoint = focusPoint,
                 modifier = Modifier.fillMaxSize()
             )
         } else {
@@ -692,6 +759,7 @@ private fun ScannerOverlayCanvas(
     scanMode: ScanMode,
     detectedQuad: QuadPoints?,
     qualityState: DetectionQualityState,
+    focusPoint: Offset?,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
@@ -760,6 +828,15 @@ private fun ScannerOverlayCanvas(
                 size = Size(boxW, boxH),
                 cornerRadius = CornerRadius(10.dp.toPx()),
                 style = Stroke(width = 1.5.dp.toPx())
+            )
+        }
+
+        if (focusPoint != null) {
+            drawCircle(
+                color = ScanLaserGlow,
+                radius = 28.dp.toPx(),
+                center = focusPoint,
+                style = Stroke(width = 2.dp.toPx())
             )
         }
     }

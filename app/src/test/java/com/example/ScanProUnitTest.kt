@@ -160,13 +160,92 @@ class ScanProUnitTest {
     }
 
     @Test
+    fun stabilityTracker_respectsAutoCaptureToggleAndCooldown() {
+        val tracker = DocumentStabilityTracker(
+            minBrightness = 40.0,
+            minSharpnessVariance = 35.0,
+            maxStableDelta = 0.03f,
+            requiredStableMs = 500L,
+            captureCooldownMs = 2000L
+        )
+        val steadyQuad = QuadPoints(
+            topLeft = NormalizedPoint(0.15f, 0.15f),
+            topRight = NormalizedPoint(0.85f, 0.15f),
+            bottomRight = NormalizedPoint(0.85f, 0.85f),
+            bottomLeft = NormalizedPoint(0.15f, 0.85f)
+        )
+
+        // With autoCaptureEnabled = false, tracker reaches LOCKED but never triggers shouldAutoCapture
+        tracker.update(steadyQuad, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = false, nowMs = 3000L)
+        val lockedManual = tracker.update(steadyQuad, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = false, nowMs = 3600L)
+        assertEquals(DetectionQualityState.LOCKED, lockedManual.qualityState)
+        assertFalse(lockedManual.shouldAutoCapture)
+
+        // Enabling autoCapture triggers once, then cooldown blocks immediate re-trigger
+        val firstTrigger = tracker.update(steadyQuad, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 3650L)
+        assertTrue(firstTrigger.shouldAutoCapture)
+
+        tracker.update(steadyQuad, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 4000L)
+        val insideCooldown = tracker.update(steadyQuad, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 4600L)
+        assertFalse(insideCooldown.shouldAutoCapture)
+
+        // After cooldown expires (3650 + 2000 = 5650), auto capture can fire again
+        tracker.update(steadyQuad, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 5200L)
+        val afterCooldown = tracker.update(steadyQuad, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 5750L)
+        assertTrue(afterCooldown.shouldAutoCapture)
+    }
+
+    @Test
+    fun quadGeometry_ordersTiltedAndPerspectiveSkewedCornersWithoutBowtie() {
+        // Rotated / strongly skewed paper sheet in scrambled vertex order
+        val tilted = listOf(
+            NormalizedPoint(0.45f, 0.90f), // bottom-ish
+            NormalizedPoint(0.86f, 0.42f), // right-ish
+            NormalizedPoint(0.14f, 0.56f), // left-ish
+            NormalizedPoint(0.54f, 0.12f)  // top-ish
+        )
+        val ordered = QuadGeometry.orderCorners(tilted)
+        assertNotNull(ordered)
+        assertTrue(QuadGeometry.validateDocumentQuad(ordered!!))
+        assertTrue(QuadGeometry.isValidManualQuad(ordered))
+    }
+
+    @Test
+    fun quadGeometry_manualCropAllowsCrossCenterConvexDragAndDetectsScreenBorderHugging() {
+        // Top-left dragged past x=0.55 while remaining a valid convex quad
+        val freeDragQuad = QuadPoints(
+            topLeft = NormalizedPoint(0.55f, 0.20f),
+            topRight = NormalizedPoint(0.90f, 0.22f),
+            bottomRight = NormalizedPoint(0.88f, 0.85f),
+            bottomLeft = NormalizedPoint(0.52f, 0.80f)
+        )
+        assertTrue(QuadGeometry.isValidManualQuad(freeDragQuad))
+
+        // Border-hugging full-screen frame detection
+        assertEquals(4, QuadGeometry.countBorderHuggingCorners(QuadPoints.FULL))
+        assertEquals(0, QuadGeometry.countBorderHuggingCorners(freeDragQuad))
+
+        // Aspect-matched ViewPort mapping preserves coordinates as identity
+        val mapped = QuadGeometry.mapImageQuadToPreviewFillCenter(
+            quad = freeDragQuad,
+            imageWidth = 720,
+            imageHeight = 1280,
+            previewWidth = 1080,
+            previewHeight = 1920
+        )
+        assertEquals(freeDragQuad.topLeft.x, mapped.topLeft.x, 0.0001f)
+        assertEquals(freeDragQuad.bottomRight.y, mapped.bottomRight.y, 0.0001f)
+    }
+
+    @Test
     fun pdfPageSizeAndOcrScripts_haveExpectedDimensionsAndCount() {
         assertEquals(595, PdfPageSize.A4.widthPoints)
         assertEquals(842, PdfPageSize.A4.heightPoints)
         assertEquals(612, PdfPageSize.LETTER.widthPoints)
         assertEquals(792, PdfPageSize.LETTER.heightPoints)
         assertEquals(5, OcrScript.entries.size)
-        assertEquals(4, ScanFilter.entries.size)
+        assertEquals(5, ScanFilter.entries.size)
+        assertTrue(ScanFilter.entries.contains(ScanFilter.AUTO_ENHANCE))
         assertEquals(4, ScanMode.entries.size)
     }
 }

@@ -12,7 +12,9 @@ import android.media.ExifInterface
 import android.net.Uri
 import com.example.domain.model.QuadPoints
 import com.example.domain.model.ScanFilter
+import com.example.domain.model.ScanMode
 import com.example.service.scanner.DocumentDetectorService
+import com.example.service.scanner.QuadGeometry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -69,11 +71,14 @@ class ImageProcessingService(
         }
 
     /**
-     * Detects document corners using OpenCV Canny/adaptive contour pipeline.
+     * Detects document corners using OpenCV multi-pass Canny/CLAHE/HSV contour pipeline.
      * Returns null when no reliable paper boundary is found.
      */
-    suspend fun detectDocumentCorners(bitmap: Bitmap): QuadPoints? = withContext(Dispatchers.Default) {
-        documentDetectorService.detectCornersInBitmap(bitmap)
+    suspend fun detectDocumentCorners(
+        bitmap: Bitmap,
+        scanMode: ScanMode = ScanMode.DOCUMENT
+    ): QuadPoints? = withContext(Dispatchers.Default) {
+        documentDetectorService.detectCornersInBitmap(bitmap, scanMode)
     }
 
     suspend fun renderEditedBitmap(
@@ -86,37 +91,55 @@ class ImageProcessingService(
         maxDimension: Int = 1800
     ): Bitmap? = withContext(Dispatchers.Default) {
         val source = decodeFileScaled(rawPath, maxDimension) ?: return@withContext null
+        try {
+            renderEditedFromBitmap(source, corners, rotationDegrees, filter, brightness, contrast)
+        } finally {
+            if (!source.isRecycled) source.recycle()
+        }
+    }
+
+    suspend fun renderEditedFromBitmap(
+        source: Bitmap,
+        corners: QuadPoints,
+        rotationDegrees: Int,
+        filter: ScanFilter,
+        brightness: Float,
+        contrast: Float
+    ): Bitmap = withContext(Dispatchers.Default) {
         val warped = warpPerspective(source, corners)
-        if (warped !== source) source.recycle()
 
         val rotated = if (rotationDegrees % 360 != 0) {
             val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
             Bitmap.createBitmap(warped, 0, 0, warped.width, warped.height, matrix, true).also {
-                if (it !== warped) warped.recycle()
+                if (it !== warped && warped !== source) warped.recycle()
             }
         } else {
             warped
         }
 
         val enhanced = applyEnhancements(rotated, filter, brightness, contrast)
-        if (enhanced !== rotated) rotated.recycle()
+        if (enhanced !== rotated && rotated !== source) rotated.recycle()
         enhanced
     }
 
     fun warpPerspective(source: Bitmap, corners: QuadPoints): Bitmap {
         documentDetectorService.warpPerspectiveOpenCv(source, corners)?.let { return it }
 
+        val ordered = QuadGeometry.orderCorners(
+            listOf(corners.topLeft, corners.topRight, corners.bottomRight, corners.bottomLeft)
+        ) ?: corners
+
         val w = source.width.toFloat()
         val h = source.height.toFloat()
 
-        val tlX = corners.topLeft.x.coerceIn(0f, 1f) * w
-        val tlY = corners.topLeft.y.coerceIn(0f, 1f) * h
-        val trX = corners.topRight.x.coerceIn(0f, 1f) * w
-        val trY = corners.topRight.y.coerceIn(0f, 1f) * h
-        val brX = corners.bottomRight.x.coerceIn(0f, 1f) * w
-        val brY = corners.bottomRight.y.coerceIn(0f, 1f) * h
-        val blX = corners.bottomLeft.x.coerceIn(0f, 1f) * w
-        val blY = corners.bottomLeft.y.coerceIn(0f, 1f) * h
+        val tlX = ordered.topLeft.x.coerceIn(0f, 1f) * w
+        val tlY = ordered.topLeft.y.coerceIn(0f, 1f) * h
+        val trX = ordered.topRight.x.coerceIn(0f, 1f) * w
+        val trY = ordered.topRight.y.coerceIn(0f, 1f) * h
+        val brX = ordered.bottomRight.x.coerceIn(0f, 1f) * w
+        val brY = ordered.bottomRight.y.coerceIn(0f, 1f) * h
+        val blX = ordered.bottomLeft.x.coerceIn(0f, 1f) * w
+        val blY = ordered.bottomLeft.y.coerceIn(0f, 1f) * h
 
         val widthTop = hypot(trX - tlX, trY - tlY)
         val widthBottom = hypot(brX - blX, brY - blY)
@@ -153,10 +176,22 @@ class ImageProcessingService(
     ): Bitmap {
         return when (filter) {
             ScanFilter.ORIGINAL -> applyColorMatrix(source, brightness, contrast, saturation = 1f)
+            ScanFilter.AUTO_ENHANCE -> applyAutoEnhance(source, brightness, contrast)
             ScanFilter.GRAYSCALE -> applyColorMatrix(source, brightness, contrast * 1.15f, saturation = 0f)
             ScanFilter.MAGIC_COLOR -> applyMagicColor(source, brightness, contrast)
             ScanFilter.BLACK_AND_WHITE -> applyDocumentBinarization(source, brightness, contrast)
         }
+    }
+
+    private fun applyAutoEnhance(source: Bitmap, brightness: Float, contrast: Float): Bitmap {
+        val claheApplied = documentDetectorService.applyAutoEnhanceOpenCv(source)
+        if (claheApplied != null) {
+            if (brightness == 0f && contrast == 1.0f) return claheApplied
+            return applyColorMatrix(claheApplied, brightness, contrast, saturation = 1.06f).also {
+                if (it !== claheApplied) claheApplied.recycle()
+            }
+        }
+        return applyMagicColor(source, brightness + 0.04f, contrast * 1.08f)
     }
 
     private fun applyColorMatrix(

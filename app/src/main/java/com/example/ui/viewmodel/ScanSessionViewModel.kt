@@ -210,21 +210,26 @@ class ScanSessionViewModel(
     ) {
         viewModelScope.launch {
             val prefs = preferencesRepository.preferencesFlow.first()
-            val decoded = imageProcessingService.decodeFileScaled(file.absolutePath, maxDimension = 1600)
+            val scanMode = _uiState.value.scanMode
+            val decoded = imageProcessingService.decodeFileScaled(file.absolutePath, maxDimension = 1800)
             val detectedFromPhoto = if (decoded != null) {
-                imageProcessingService.detectDocumentCorners(decoded).also { decoded.recycle() }
+                imageProcessingService.detectDocumentCorners(decoded, scanMode).also { decoded.recycle() }
             } else {
                 null
             }
-            val finalCorners = detectedFromPhoto ?: capturedImageQuadHint ?: QuadPoints.FULL
+
+            val resolvedCorners = resolveBestCorners(detectedFromPhoto, capturedImageQuadHint)
+            val detectionFailed = resolvedCorners == null
+            val finalCorners = resolvedCorners ?: QuadPoints()
 
             val draft = DraftScanPage(
                 id = UUID.randomUUID().toString(),
                 rawImagePath = file.absolutePath,
                 previewImagePath = file.absolutePath,
                 corners = finalCorners,
+                needsManualCrop = detectionFailed,
                 filter = prefs.defaultScanFilter,
-                scanMode = _uiState.value.scanMode
+                scanMode = scanMode
             )
 
             var wasRetake = false
@@ -232,13 +237,20 @@ class ScanSessionViewModel(
             _uiState.update { state ->
                 wasRetake = state.isRetakingCurrentPage
                 isMulti = state.isMultiPageMode
+                val openManualCropImmediately = detectionFailed && (wasRetake || !isMulti)
+                val infoMessage = if (openManualCropImmediately) {
+                    "Could not auto-detect paper edges — drag the 4 corners to crop."
+                } else {
+                    null
+                }
                 if (state.isRetakingCurrentPage && state.selectedIndex in state.pages.indices) {
                     val mutable = state.pages.toMutableList()
                     mutable[state.selectedIndex] = draft
                     state.copy(
                         pages = mutable,
                         isRetakingCurrentPage = false,
-                        errorMessage = null
+                        isCropMode = openManualCropImmediately,
+                        errorMessage = infoMessage
                     )
                 } else {
                     val updated = state.pages + draft
@@ -246,7 +258,8 @@ class ScanSessionViewModel(
                         pages = updated,
                         selectedIndex = updated.lastIndex,
                         isRetakingCurrentPage = false,
-                        errorMessage = null
+                        isCropMode = openManualCropImmediately,
+                        errorMessage = infoMessage
                     )
                 }
             }
@@ -260,33 +273,40 @@ class ScanSessionViewModel(
         if (uris.isEmpty()) return
         viewModelScope.launch {
             val prefs = preferencesRepository.preferencesFlow.first()
+            val scanMode = _uiState.value.scanMode
             val newDrafts = mutableListOf<DraftScanPage>()
             uris.forEach { uri ->
                 val targetFile = createTempCaptureFile()
                 runCatching {
                     imageProcessingService.copyUriToFile(uri, targetFile)
-                    val decoded = imageProcessingService.decodeFileScaled(targetFile.absolutePath, 1400)
+                    val decoded = imageProcessingService.decodeFileScaled(targetFile.absolutePath, 1600)
                     val corners = if (decoded != null) {
-                        imageProcessingService.detectDocumentCorners(decoded).also { decoded.recycle() }
+                        imageProcessingService.detectDocumentCorners(decoded, scanMode).also { decoded.recycle() }
                     } else null
                     newDrafts += DraftScanPage(
                         id = UUID.randomUUID().toString(),
                         rawImagePath = targetFile.absolutePath,
                         previewImagePath = targetFile.absolutePath,
-                        corners = corners ?: QuadPoints.FULL,
+                        corners = corners ?: QuadPoints(),
+                        needsManualCrop = corners == null,
                         filter = prefs.defaultScanFilter,
-                        scanMode = _uiState.value.scanMode
+                        scanMode = scanMode
                     )
                 }
             }
 
             if (newDrafts.isNotEmpty()) {
+                val firstNeedsCrop = newDrafts.first().needsManualCrop
                 _uiState.update { state ->
                     val updated = state.pages + newDrafts
                     state.copy(
                         pages = updated,
                         selectedIndex = if (state.pages.isEmpty()) 0 else state.pages.size,
                         isRetakingCurrentPage = false,
+                        isCropMode = firstNeedsCrop,
+                        errorMessage = if (firstNeedsCrop) {
+                            "Could not auto-detect paper edges — drag the 4 corners to crop."
+                        } else null,
                         exportState = ExportUiState.Idle
                     )
                 }
@@ -300,7 +320,15 @@ class ScanSessionViewModel(
 
     fun selectPage(index: Int) {
         if (index !in _uiState.value.pages.indices) return
-        _uiState.update { it.copy(selectedIndex = index, quickOcrText = "", quickOcrError = null) }
+        val page = _uiState.value.pages[index]
+        _uiState.update {
+            it.copy(
+                selectedIndex = index,
+                isCropMode = page.needsManualCrop,
+                quickOcrText = "",
+                quickOcrError = null
+            )
+        }
         refreshActivePageBitmaps()
     }
 
@@ -311,16 +339,19 @@ class ScanSessionViewModel(
         runCatching { File(removed.rawImagePath).delete() }
         val remaining = state.pages.toMutableList().apply { removeAt(state.selectedIndex) }
         val nextIndex = remaining.lastIndex.coerceAtLeast(0).coerceAtMost(state.selectedIndex)
-        _uiState.update { it.copy(pages = remaining, selectedIndex = nextIndex) }
+        _uiState.update { it.copy(pages = remaining, selectedIndex = nextIndex, isCropMode = false) }
         refreshActivePageBitmaps()
     }
 
     fun prepareRetakeCurrentPage() {
         stabilityTracker.reset()
-        _uiState.update { it.copy(isRetakingCurrentPage = true, stabilityProgress = 0f) }
+        _uiState.update { it.copy(isRetakingCurrentPage = true, isCropMode = false, stabilityProgress = 0f) }
     }
 
     fun toggleCropMode(enabled: Boolean) {
+        if (!enabled) {
+            updateActivePage { it.copy(needsManualCrop = false) }
+        }
         _uiState.update { it.copy(isCropMode = enabled) }
         if (!enabled) {
             refreshActivePageBitmaps()
@@ -328,21 +359,21 @@ class ScanSessionViewModel(
     }
 
     fun updateActiveCorners(corners: QuadPoints) {
-        updateActivePage { it.copy(corners = corners) }
+        updateActivePage { it.copy(corners = corners, needsManualCrop = false) }
     }
 
     fun resetActiveCornersFull() {
-        updateActivePage { it.copy(corners = QuadPoints.FULL) }
+        updateActivePage { it.copy(corners = QuadPoints.FULL, needsManualCrop = false) }
     }
 
     fun autoDetectActiveCorners() {
         val page = _uiState.value.activePage ?: return
         viewModelScope.launch {
-            val bmp = imageProcessingService.decodeFileScaled(page.rawImagePath, 1400) ?: return@launch
-            val detected = imageProcessingService.detectDocumentCorners(bmp)
+            val bmp = imageProcessingService.decodeFileScaled(page.rawImagePath, 1600) ?: return@launch
+            val detected = imageProcessingService.detectDocumentCorners(bmp, page.scanMode)
             bmp.recycle()
             if (detected != null) {
-                updateActivePage { it.copy(corners = detected) }
+                updateActivePage { it.copy(corners = detected, needsManualCrop = false) }
                 _uiState.update { it.copy(errorMessage = null) }
             } else {
                 _uiState.update {
@@ -386,19 +417,49 @@ class ScanSessionViewModel(
         previewJob?.cancel()
         previewJob = viewModelScope.launch {
             _uiState.update { it.copy(isRenderingPreview = true) }
-            val rawBmp = imageProcessingService.decodeFileScaled(page.rawImagePath, maxDimension = 1200)
+            val rawBmp = imageProcessingService.decodeFileScaled(page.rawImagePath, maxDimension = 1300)
             _cropSourceBitmap.value = rawBmp
-            val rendered = imageProcessingService.renderEditedBitmap(
-                rawPath = page.rawImagePath,
-                corners = page.corners,
-                rotationDegrees = page.rotationDegrees,
-                filter = page.filter,
-                brightness = page.brightness,
-                contrast = page.contrast,
-                maxDimension = 1200
-            )
+            val rendered = if (rawBmp != null) {
+                imageProcessingService.renderEditedFromBitmap(
+                    source = rawBmp,
+                    corners = page.corners,
+                    rotationDegrees = page.rotationDegrees,
+                    filter = page.filter,
+                    brightness = page.brightness,
+                    contrast = page.contrast
+                )
+            } else {
+                null
+            }
             _editorPreviewBitmap.value = rendered
             _uiState.update { it.copy(isRenderingPreview = false) }
+        }
+    }
+
+    private fun resolveBestCorners(
+        detectedFromPhoto: QuadPoints?,
+        liveHint: QuadPoints?
+    ): QuadPoints? {
+        if (detectedFromPhoto == null) return liveHint
+        if (liveHint == null) return detectedFromPhoto
+
+        val photoArea = com.example.service.scanner.QuadGeometry.polygonArea(
+            listOf(
+                detectedFromPhoto.topLeft,
+                detectedFromPhoto.topRight,
+                detectedFromPhoto.bottomRight,
+                detectedFromPhoto.bottomLeft
+            )
+        )
+        val hintArea = com.example.service.scanner.QuadGeometry.polygonArea(
+            listOf(liveHint.topLeft, liveHint.topRight, liveHint.bottomRight, liveHint.bottomLeft)
+        )
+        // If full-photo detector grabbed a small inner table/card while live preview was locked on outer paper,
+        // keep the live outer paper boundary
+        return if (hintArea > 0.15f && photoArea < hintArea * 0.55f) {
+            liveHint
+        } else {
+            detectedFromPhoto
         }
     }
 

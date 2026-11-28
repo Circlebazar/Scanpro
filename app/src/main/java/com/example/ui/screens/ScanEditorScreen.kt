@@ -66,6 +66,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,14 +74,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
@@ -92,6 +97,7 @@ import com.example.domain.model.QuadPoints
 import com.example.domain.model.ScanFilter
 import com.example.domain.model.ScannedDocument
 import com.example.domain.model.UserPreferences
+import com.example.service.scanner.QuadGeometry
 import com.example.ui.theme.ScanLaserGlow
 import com.example.ui.viewmodel.ExportUiState
 import com.example.ui.viewmodel.ScanSessionViewModel
@@ -100,6 +106,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -614,6 +621,11 @@ private fun InteractiveQuadCropper(
     onCornersChange: (QuadPoints) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val currentCorners by rememberUpdatedState(corners)
+    val currentOnCornersChange by rememberUpdatedState(onCornersChange)
+    var activeHandle by remember { mutableIntStateOf(-1) }
+    val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
+
     BoxWithConstraints(
         modifier = modifier,
         contentAlignment = Alignment.Center
@@ -629,62 +641,70 @@ private fun InteractiveQuadCropper(
         Box(
             modifier = Modifier
                 .size(displayW, displayH)
-                .pointerInput(corners) {
-                    var activeHandle = -1
+                .pointerInput(Unit) {
                     detectDragGestures(
                         onDragStart = { offset ->
                             val w = size.width.toFloat().coerceAtLeast(1f)
                             val h = size.height.toFloat().coerceAtLeast(1f)
+                            val c = currentCorners
                             val pts = listOf(
-                                Offset(corners.topLeft.x * w, corners.topLeft.y * h),
-                                Offset(corners.topRight.x * w, corners.topRight.y * h),
-                                Offset(corners.bottomRight.x * w, corners.bottomRight.y * h),
-                                Offset(corners.bottomLeft.x * w, corners.bottomLeft.y * h)
+                                Offset(c.topLeft.x * w, c.topLeft.y * h),
+                                Offset(c.topRight.x * w, c.topRight.y * h),
+                                Offset(c.bottomRight.x * w, c.bottomRight.y * h),
+                                Offset(c.bottomLeft.x * w, c.bottomLeft.y * h)
                             )
-                            activeHandle = pts.indices.minByOrNull { idx ->
+                            val nearest = pts.indices.minByOrNull { idx ->
                                 hypot(pts[idx].x - offset.x, pts[idx].y - offset.y)
                             } ?: -1
+                            activeHandle = nearest
                         },
+                        onDragEnd = { activeHandle = -1 },
+                        onDragCancel = { activeHandle = -1 },
                         onDrag = { change, dragAmount ->
                             change.consume()
+                            val handle = activeHandle
+                            if (handle !in 0..3) return@detectDragGestures
                             val w = size.width.toFloat().coerceAtLeast(1f)
                             val h = size.height.toFloat().coerceAtLeast(1f)
                             val dx = dragAmount.x / w
                             val dy = dragAmount.y / h
-                            val updated = when (activeHandle) {
-                                0 -> corners.copy(
+                            val c = currentCorners
+                            val candidate = when (handle) {
+                                0 -> c.copy(
                                     topLeft = NormalizedPoint(
-                                        (corners.topLeft.x + dx).coerceIn(0f, 0.48f),
-                                        (corners.topLeft.y + dy).coerceIn(0f, 0.48f)
+                                        (c.topLeft.x + dx).coerceIn(0f, 1f),
+                                        (c.topLeft.y + dy).coerceIn(0f, 1f)
                                     )
                                 )
-                                1 -> corners.copy(
+                                1 -> c.copy(
                                     topRight = NormalizedPoint(
-                                        (corners.topRight.x + dx).coerceIn(0.52f, 1f),
-                                        (corners.topRight.y + dy).coerceIn(0f, 0.48f)
+                                        (c.topRight.x + dx).coerceIn(0f, 1f),
+                                        (c.topRight.y + dy).coerceIn(0f, 1f)
                                     )
                                 )
-                                2 -> corners.copy(
+                                2 -> c.copy(
                                     bottomRight = NormalizedPoint(
-                                        (corners.bottomRight.x + dx).coerceIn(0.52f, 1f),
-                                        (corners.bottomRight.y + dy).coerceIn(0.52f, 1f)
+                                        (c.bottomRight.x + dx).coerceIn(0f, 1f),
+                                        (c.bottomRight.y + dy).coerceIn(0f, 1f)
                                     )
                                 )
-                                3 -> corners.copy(
+                                3 -> c.copy(
                                     bottomLeft = NormalizedPoint(
-                                        (corners.bottomLeft.x + dx).coerceIn(0f, 0.48f),
-                                        (corners.bottomLeft.y + dy).coerceIn(0.52f, 1f)
+                                        (c.bottomLeft.x + dx).coerceIn(0f, 1f),
+                                        (c.bottomLeft.y + dy).coerceIn(0f, 1f)
                                     )
                                 )
-                                else -> corners
+                                else -> c
                             }
-                            onCornersChange(updated)
+                            if (QuadGeometry.isValidManualQuad(candidate)) {
+                                currentOnCornersChange(candidate)
+                            }
                         }
                     )
                 }
         ) {
             Image(
-                bitmap = bitmap.asImageBitmap(),
+                bitmap = imageBitmap,
                 contentDescription = "Crop source",
                 contentScale = ContentScale.FillBounds,
                 modifier = Modifier.fillMaxSize()
@@ -707,9 +727,82 @@ private fun InteractiveQuadCropper(
                 drawPath(path, color = ScanLaserGlow.copy(alpha = 0.14f))
                 drawPath(path, color = ScanLaserGlow, style = Stroke(width = 2.5.dp.toPx()))
 
-                listOf(p0, p1, p2, p3).forEach { pt ->
-                    drawCircle(color = Color.White, radius = 11.dp.toPx(), center = pt)
-                    drawCircle(color = ScanLaserGlow, radius = 8.dp.toPx(), center = pt)
+                val pts = listOf(p0, p1, p2, p3)
+                for (i in 0 until 4) {
+                    val mid = Offset((pts[i].x + pts[(i + 1) % 4].x) * 0.5f, (pts[i].y + pts[(i + 1) % 4].y) * 0.5f)
+                    drawCircle(color = Color.White, radius = 5.dp.toPx(), center = mid)
+                    drawCircle(color = ScanLaserGlow, radius = 3.5.dp.toPx(), center = mid)
+                }
+
+                pts.forEachIndexed { idx, pt ->
+                    val isDragging = idx == activeHandle
+                    drawCircle(color = Color.White, radius = (if (isDragging) 14 else 11).dp.toPx(), center = pt)
+                    drawCircle(color = ScanLaserGlow, radius = (if (isDragging) 10 else 8).dp.toPx(), center = pt)
+                }
+
+                // Precision corner magnifier loupe while dragging
+                val activePtNorm = when (activeHandle) {
+                    0 -> corners.topLeft
+                    1 -> corners.topRight
+                    2 -> corners.bottomRight
+                    3 -> corners.bottomLeft
+                    else -> null
+                }
+                if (activePtNorm != null) {
+                    val loupeSize = 96.dp.toPx()
+                    val margin = 12.dp.toPx()
+                    val placeRight = activePtNorm.x < 0.5f
+                    val loupeLeft = if (placeRight) w - loupeSize - margin else margin
+                    val loupeTop = margin
+                    val loupeCenter = Offset(loupeLeft + loupeSize / 2f, loupeTop + loupeSize / 2f)
+
+                    val patchSize = (minOf(bitmap.width, bitmap.height) * 0.18f).roundToInt().coerceIn(40, 320)
+                    val srcCx = (activePtNorm.x * bitmap.width).roundToInt()
+                    val srcCy = (activePtNorm.y * bitmap.height).roundToInt()
+                    val srcLeft = (srcCx - patchSize / 2).coerceIn(0, (bitmap.width - patchSize).coerceAtLeast(0))
+                    val srcTop = (srcCy - patchSize / 2).coerceIn(0, (bitmap.height - patchSize).coerceAtLeast(0))
+                    val srcW = minOf(patchSize, bitmap.width - srcLeft).coerceAtLeast(1)
+                    val srcH = minOf(patchSize, bitmap.height - srcTop).coerceAtLeast(1)
+
+                    val circlePath = Path().apply {
+                        addOval(
+                            androidx.compose.ui.geometry.Rect(
+                                loupeLeft,
+                                loupeTop,
+                                loupeLeft + loupeSize,
+                                loupeTop + loupeSize
+                            )
+                        )
+                    }
+                    clipPath(circlePath) {
+                        drawImage(
+                            image = imageBitmap,
+                            srcOffset = IntOffset(srcLeft, srcTop),
+                            srcSize = IntSize(srcW, srcH),
+                            dstOffset = IntOffset(loupeLeft.roundToInt(), loupeTop.roundToInt()),
+                            dstSize = IntSize(loupeSize.roundToInt(), loupeSize.roundToInt())
+                        )
+                    }
+                    drawCircle(
+                        color = Color.White,
+                        radius = loupeSize / 2f,
+                        center = loupeCenter,
+                        style = Stroke(width = 3.dp.toPx())
+                    )
+                    drawLine(
+                        color = ScanLaserGlow,
+                        start = Offset(loupeCenter.x - 10.dp.toPx(), loupeCenter.y),
+                        end = Offset(loupeCenter.x + 10.dp.toPx(), loupeCenter.y),
+                        strokeWidth = 2.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = ScanLaserGlow,
+                        start = Offset(loupeCenter.x, loupeCenter.y - 10.dp.toPx()),
+                        end = Offset(loupeCenter.x, loupeCenter.y + 10.dp.toPx()),
+                        strokeWidth = 2.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
                 }
             }
         }
